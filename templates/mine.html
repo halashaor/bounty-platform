@@ -30,7 +30,11 @@
   {{ tabs('mine', 'tasks') }}
   <header class="mine-head">
     <div><span class="label">我的任务</span><div class="bigrow"><b class="big num">{{ groups.yours|length }}</b><span>件事轮到你</span></div></div>
-    <a class="btn btn-line" href="{{ url_for('index') }}">{{ icon('compass') }}去发现找任务</a>
+    <div class="mine-actions">
+      <a class="btn btn-line btn-sm" href="{{ url_for('archive.board', scope='mine') }}">{{ icon('archive') }}归档任务{% if my_archived %} ({{ my_archived }}){% endif %}</a>
+      <a class="btn btn-line btn-sm" href="{{ url_for('archive.trash') }}">{{ icon('trash') }}回收站{% if my_trash %} ({{ my_trash }}){% endif %}</a>
+      <a class="btn btn-line btn-sm" href="{{ url_for('index') }}">{{ icon('compass') }}去发现找任务</a>
+    </div>
   </header>
   {% for key, title, note in [
     ('yours', '轮到你', '你在做的（包括一起做的大任务）、被退回要改的、等你验收的'),

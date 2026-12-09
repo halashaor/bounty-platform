@@ -39,7 +39,7 @@ def _text(value, label, limit):
 
 
 def _task_ok(db, task_id):
-    if task_id is not None and not db.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone():
+    if task_id is not None and not db.execute('SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone():
         raise InvalidAction('关联的任务不存在。')
 
 
@@ -110,7 +110,7 @@ def link_spawn(path, user_id, note_id, task_id):
     """A problem that was published as a task remembers it; when that task is done, the problem counts as solved."""
     with connect(path, write=True) as db:
         note = db.execute('SELECT * FROM notes WHERE id=?', (note_id,)).fetchone()
-        task = db.execute('SELECT owner_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute('SELECT owner_id FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
         if note and task and note['user_id'] == user_id == task['owner_id'] and note['kind'] == 'problem':
             db.execute('UPDATE notes SET spawned_task_id=? WHERE id=?', (task_id, note_id))
 
@@ -141,8 +141,10 @@ def set_todo(path, user_id, todo_id, state=None, private=None, title=None):
 # ---------------- 读 ----------------
 NOTE_SELECT = '''SELECT n.*,u.name user_name,t.title task_title,s.title spawned_title,s.status spawned_status,
         v.name solved_name
-    FROM notes n JOIN users u ON u.id=n.user_id LEFT JOIN tasks t ON t.id=n.task_id
-    LEFT JOIN tasks s ON s.id=n.spawned_task_id LEFT JOIN users v ON v.id=n.solved_by'''
+    FROM notes n JOIN users u ON u.id=n.user_id
+    LEFT JOIN tasks t ON t.id=n.task_id AND t.deleted_at IS NULL
+    LEFT JOIN tasks s ON s.id=n.spawned_task_id AND s.deleted_at IS NULL
+    LEFT JOIN users v ON v.id=n.solved_by'''
 
 
 def _decorate(db, rows, viewer):
@@ -180,17 +182,17 @@ def _synced(db, user_id, since, until):
     """What the site already knows this person did on tasks, as small timeline items."""
     items = []
     for row in db.execute('''SELECT t.id,t.title,t.created_at FROM tasks t
-            WHERE t.owner_id=? AND t.parent_id IS NULL AND t.created_at>? AND t.created_at<=?''', (user_id, since, until)):
+            WHERE t.owner_id=? AND t.deleted_at IS NULL AND t.parent_id IS NULL AND t.created_at>? AND t.created_at<=?''', (user_id, since, until)):
         items.append(dict(at=row['created_at'], verb='发布了', task_id=row['id'], title=row['title']))
     for row in db.execute(f'''SELECT e.kind,e.body,e.created_at,t.id,t.title FROM events e JOIN tasks t ON t.id=e.task_id
-            WHERE e.user_id=? AND e.kind IN ({','.join('?' * len(SYNCED))}) AND e.created_at>? AND e.created_at<=?''',
+            WHERE e.user_id=? AND t.deleted_at IS NULL AND e.kind IN ({','.join('?' * len(SYNCED))}) AND e.created_at>? AND e.created_at<=?''',
                           (user_id, *SYNCED, since, until)):
         if row['kind'] == 'split':
             items.append(dict(at=row['created_at'], verb='在', task_id=row['id'], title=row['title'], tail=f'里拆出分工「{row["body"]}」'))
         else:
             items.append(dict(at=row['created_at'], verb=SYNCED[row['kind']], task_id=row['id'], title=row['title']))
     for row in db.execute('''SELECT h.awarded_at,t.id,t.title,t.importance,t.urgency FROM honors h JOIN tasks t ON t.id=h.task_id
-            WHERE h.user_id=? AND h.awarded_at>? AND h.awarded_at<=?''', (user_id, since, until)):
+            WHERE h.user_id=? AND t.deleted_at IS NULL AND h.awarded_at>? AND h.awarded_at<=?''', (user_id, since, until)):
         items.append(dict(at=row['awarded_at'], verb='', task_id=row['id'], title=row['title'], tail='验收通过',
                           medal=medal_key(row)))
     return items
@@ -240,9 +242,11 @@ def todos(db, owner, viewer):
     """Open to-dos grouped under the tasks this person is doing (those groups appear even when empty), then the rest;
     what was finished in the last day stays visible, struck through."""
     tasks = db.execute('''SELECT t.id,t.title,t.importance,t.urgency FROM tasks t JOIN task_members m ON m.task_id=t.id
-        WHERE m.user_id=? AND t.status IN ('open','active','review') AND t.parent_id IS NULL ORDER BY t.deadline''', (owner,)).fetchall()
+        WHERE m.user_id=? AND t.deleted_at IS NULL AND t.status IN ('open','active','review') AND t.deadline>?
+          AND t.parent_id IS NULL ORDER BY t.deadline''', (owner, now())).fetchall()
     recent = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    rows = db.execute('''SELECT d.*,t.title task_title,t.importance,t.urgency FROM todos d LEFT JOIN tasks t ON t.id=d.task_id
+    rows = db.execute('''SELECT d.*,t.title task_title,t.importance,t.urgency FROM todos d
+        LEFT JOIN tasks t ON t.id=d.task_id AND t.deleted_at IS NULL
         WHERE d.user_id=:owner AND (d.private=0 OR d.user_id=:viewer)
           AND (d.state IN ('todo','doing') OR (d.state='done' AND d.done_at>:recent))
         ORDER BY d.state='done',d.state<>'doing',d.id''', dict(owner=owner, viewer=viewer, recent=recent)).fetchall()
@@ -252,10 +256,13 @@ def todos(db, owner, viewer):
         order.append(task['id'])
     loose = dict(task_id=None, title='其他', medal=None, items=[])
     for row in rows:
-        if row['task_id'] and row['task_id'] not in groups:
-            groups[row['task_id']] = dict(task_id=row['task_id'], title=row['task_title'], medal=medal_key(row), items=[])
-            order.append(row['task_id'])
-        (groups[row['task_id']] if row['task_id'] else loose)['items'].append(dict(row))
+        if row['task_id'] and row['task_title'] is not None:
+            if row['task_id'] not in groups:
+                groups[row['task_id']] = dict(task_id=row['task_id'], title=row['task_title'], medal=medal_key(row), items=[])
+                order.append(row['task_id'])
+            groups[row['task_id']]['items'].append(dict(row))
+        else:
+            loose['items'].append(dict(row))
     return [groups[key] for key in order] + [loose]
 
 
@@ -275,15 +282,17 @@ def team(db, viewer, tz, crew_only=False):
         AND n.solved_at IS NULL AND n.user_id<>:viewer AND COALESCE(s.status,'')<>'done'
         ORDER BY n.created_at DESC LIMIT 12''', dict(viewer=viewer)).fetchall(), viewer)]
     crew = {row[0] for row in db.execute('''SELECT DISTINCT b.user_id FROM task_members a JOIN task_members b ON b.task_id=a.task_id
-        JOIN tasks t ON t.id=a.task_id WHERE a.user_id=? AND t.status IN ('open','active','review')''', (viewer,))}
+        JOIN tasks t ON t.id=a.task_id WHERE a.user_id=? AND t.deleted_at IS NULL AND t.status IN ('open','active','review')
+          AND t.deadline>?''', (viewer, now()))}
     doing = defaultdict(list)
     for row in db.execute('''SELECT m.user_id,t.id,t.title,
             (SELECT d.title FROM todos d WHERE d.user_id=m.user_id AND d.task_id=t.id AND d.state='doing' AND d.private=0
              ORDER BY d.updated_at DESC LIMIT 1) now_doing,
             (SELECT p.title FROM tasks p JOIN task_members q ON q.task_id=p.id
-             WHERE p.parent_id=t.id AND q.user_id=m.user_id AND p.status='active' LIMIT 1) piece
+             WHERE p.parent_id=t.id AND p.deleted_at IS NULL AND q.user_id=m.user_id AND p.status='active' LIMIT 1) piece
         FROM task_members m JOIN tasks t ON t.id=m.task_id
-        WHERE t.status IN ('active','review') AND t.parent_id IS NULL ORDER BY t.deadline'''):
+        WHERE t.deleted_at IS NULL AND t.status IN ('active','review') AND t.deadline>? AND t.parent_id IS NULL
+        ORDER BY t.deadline''', (now(),)):
         doing[row['user_id']].append(dict(id=row['id'], title=row['title'], now=row['now_doing'] or row['piece']))
     quiet_since = (datetime.now(timezone.utc) - timedelta(days=QUIET_DAYS)).isoformat()
     people, quiet = [], []
@@ -404,8 +413,9 @@ def install(app):
 
     def my_tasks(db):
         return db.execute('''SELECT t.id,t.title,t.importance,t.urgency FROM tasks t JOIN task_members m ON m.task_id=t.id
-            WHERE m.user_id=? AND t.status IN ('open','active','review') AND t.parent_id IS NULL ORDER BY t.deadline''',
-                          (g.user['id'],)).fetchall()
+            WHERE m.user_id=? AND t.deleted_at IS NULL AND t.status IN ('open','active','review') AND t.deadline>?
+              AND t.parent_id IS NULL ORDER BY t.deadline''',
+                          (g.user['id'], now())).fetchall()
 
     def show(owner):
         before = request.args.get('before', '')
@@ -419,7 +429,7 @@ def install(app):
             people = db.execute('SELECT id,name FROM users ORDER BY name').fetchall()
             crew = {row[0] for row in db.execute('''SELECT DISTINCT b.user_id FROM task_members a
                 JOIN task_members b ON b.task_id=a.task_id JOIN tasks t ON t.id=a.task_id
-                WHERE a.user_id=? AND t.status IN ('open','active','review')''', (g.user['id'],))}
+                WHERE a.user_id=? AND t.deleted_at IS NULL AND t.status IN ('open','active','review')''', (g.user['id'],))}
         return render_template('notes.html', person=person, mine=owner == g.user['id'], data=data, groups=groups,
                                tasks=tasks, before=before, fresh=request.args.get('new', type=int),
                                solved=request.args.get('solved', type=int),
@@ -482,7 +492,7 @@ def install(app):
         if kind == 'problem' and form.get('spawn') == '1':
             head, _, more = form.get('body', '').strip().partition('\n')
             with connect(path) as db:
-                task = db.execute('SELECT project FROM tasks WHERE id=?', (task_id,)).fetchone() if task_id else None
+                task = db.execute('SELECT project FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone() if task_id else None
             return redirect(url_for('new_task', title=head.strip()[:120], description=(more.strip() or head.strip())[:10000],
                                     project=(task['project'] or '') if task else '', from_note=note_id))
         return redirect(url_for('notes.mine', new=note_id) + f'#n{note_id}')

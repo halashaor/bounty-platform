@@ -24,7 +24,9 @@ def open_tasks(db, user_id):
 
 
 def earned_keys(db, user_id):
-    return {row['medal_key'] for row in db.execute('SELECT medal_key FROM honors WHERE user_id=?', (user_id,))}
+    return {row['medal_key'] for row in db.execute(
+        'SELECT h.medal_key FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL',
+        (user_id,))}
 
 
 def tags_by_task(db, task_ids=None):
@@ -55,9 +57,9 @@ def profile(db, user_id):
     apart, so the home page can show one lane for each; dismissals lower both."""
     current = datetime.now(timezone.utc)
     history = db.execute('''SELECT t.id,t.title,t.description,t.project,h.awarded_at at,1.0 base FROM honors h
-        JOIN tasks t ON t.id=h.task_id WHERE h.user_id=?
+        JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL
         UNION ALL SELECT t.id,t.title,t.description,t.project,t.created_at,0.5 FROM tasks t
-        WHERE t.id IN (SELECT task_id FROM task_members WHERE user_id=?) AND t.status IN ('active','review')''',
+        WHERE t.deleted_at IS NULL AND t.id IN (SELECT task_id FROM task_members WHERE user_id=?) AND t.status IN ('active','review')''',
                          (user_id, user_id)).fetchall()
     tags_of = tags_by_task(db, [row['id'] for row in history])
     tag_weight, project_weight, tag_count, done_texts = Counter(), Counter(), Counter(), []
@@ -96,7 +98,7 @@ def recommend(db, user_id, limit=3, batch=0, lane='all', exclude=()):
     tasks = [task for task in open_tasks(db, user_id) if task['id'] not in me['dismissed'] and task['id'] not in exclude]
     tags_of = tags_by_task(db, [task['id'] for task in tasks])
     project_start = {row['project']: row['first'] for row in db.execute(
-        'SELECT project,MIN(created_at) first FROM tasks WHERE project IS NOT NULL GROUP BY project')}
+        'SELECT project,MIN(created_at) first FROM tasks WHERE project IS NOT NULL AND deleted_at IS NULL GROUP BY project')}
     newcomer = len(me['done_texts']) < 3
     ranked = []
     for task in tasks:
@@ -235,8 +237,9 @@ def directions(db, chosen=()):
 def past_tags(db, user_id, limit=3):
     """The tags this person has actually finished, most first: the visible basis of the "按你做过的" lane."""
     return [(row['tag'], row['n']) for row in db.execute(
-        'SELECT tag,COUNT(*) n FROM honors h JOIN task_tags x ON x.task_id=h.task_id WHERE h.user_id=? '
-        'GROUP BY tag ORDER BY n DESC,MAX(h.awarded_at) DESC LIMIT ?', (user_id, limit))]
+        'SELECT x.tag,COUNT(*) n FROM honors h JOIN tasks t ON t.id=h.task_id JOIN task_tags x ON x.task_id=h.task_id '
+        'WHERE h.user_id=? AND t.deleted_at IS NULL GROUP BY x.tag ORDER BY n DESC,MAX(h.awarded_at) DESC LIMIT ?',
+        (user_id, limit))]
 
 
 def team_feed(db, viewer_id, limit=6):
@@ -250,11 +253,14 @@ def team_feed(db, viewer_id, limit=6):
             (SELECT COUNT(*) FROM claps c WHERE c.task_id=t.id) claps,
             EXISTS(SELECT 1 FROM claps c WHERE c.task_id=t.id AND c.user_id=?) clapped,
             EXISTS(SELECT 1 FROM honors h WHERE h.task_id=t.id AND h.user_id=?) mine
-        FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.kind='accept' AND t.status='done' AND t.parent_id IS NULL
+        FROM events e JOIN tasks t ON t.id=e.task_id
+        WHERE e.kind='accept' AND t.status='done' AND t.parent_id IS NULL AND t.deleted_at IS NULL
         ORDER BY e.id DESC LIMIT ?''', (viewer_id, viewer_id, limit)).fetchall()
     posted = db.execute('''SELECT 'posted' kind,t.created_at at,t.id task_id,t.title,u.name who,0 others,
             t.importance || '-' || t.urgency medal_key,0 claps,0 clapped,0 mine
-        FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.status='open' AND t.parent_id IS NULL ORDER BY t.id DESC LIMIT ?''', (limit,)).fetchall()
+        FROM tasks t JOIN users u ON u.id=t.owner_id
+        WHERE t.status='open' AND t.parent_id IS NULL AND t.deleted_at IS NULL AND t.deadline>?
+        ORDER BY t.id DESC LIMIT ?''', (now(), limit)).fetchall()
     return sorted([dict(row) for row in (*done, *posted)], key=lambda row: row['at'], reverse=True)[:limit]
 
 
@@ -266,7 +272,8 @@ def week_summary(db, tz=timezone.utc):
     days = [0] * 7
     this_week = last_week = 0
     since = last_monday.astimezone(timezone.utc).isoformat()   # 库里存的是 UTC 字符串，比较前先换算
-    for row in db.execute("SELECT created_at FROM events WHERE kind='accept' AND created_at>=?", (since,)):
+    for row in db.execute('''SELECT e.created_at FROM events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.kind='accept' AND t.deleted_at IS NULL AND e.created_at>=?''', (since,)):
         moment = _parse(row['created_at']).astimezone(tz)
         if moment >= monday:
             this_week += 1
@@ -278,14 +285,16 @@ def week_summary(db, tz=timezone.utc):
 
 def person_stats(db, user_id):
     row = db.execute('''SELECT COUNT(*) done, COUNT(DISTINCT NULLIF(t.owner_id,h.user_id)) helped,
-            (SELECT COUNT(*) FROM claps c JOIN honors h2 ON h2.task_id=c.task_id WHERE h2.user_id=?) claps,
-            (SELECT COUNT(*) FROM tasks WHERE owner_id=?) posted
-        FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=?''', (user_id, user_id, user_id)).fetchone()
+            (SELECT COUNT(*) FROM claps c JOIN honors h2 ON h2.task_id=c.task_id JOIN tasks t2 ON t2.id=h2.task_id
+             WHERE h2.user_id=? AND t2.deleted_at IS NULL) claps,
+            (SELECT COUNT(*) FROM tasks WHERE owner_id=? AND deleted_at IS NULL) posted
+        FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL''', (user_id, user_id, user_id)).fetchone()
     return dict(row)
 
 
 def my_tasks(db, user_id):
-    """Group a person's tasks by whose move it is, newest activity first."""
+    """Group a person's active and finished tasks by whose move it is, newest activity first.
+    Expired (uncompleted past-deadline) tasks live in 归档任务 instead of scattering here."""
     rows = db.execute('''SELECT t.*,u.name owner_name,b.title big_title,b.owner_id big_owner,
             EXISTS(SELECT 1 FROM extensions x WHERE x.task_id=t.id AND x.status='pending') asks_extend,
             EXISTS(SELECT 1 FROM task_members m WHERE m.task_id=t.id AND m.user_id=:me) member,
@@ -297,9 +306,11 @@ def my_tasks(db, user_id):
             (SELECT x.name FROM events e JOIN users x ON x.id=e.user_id WHERE e.task_id=t.id ORDER BY e.id DESC LIMIT 1) last_name,
             (SELECT created_at FROM events e WHERE e.task_id=t.id ORDER BY e.id DESC LIMIT 1) last_at
         FROM tasks t JOIN users u ON u.id=t.owner_id LEFT JOIN tasks b ON b.id=t.parent_id
-        WHERE t.owner_id=:me OR member OR (t.status='review' AND b.owner_id=:me AND b.status<>'done')
-            OR (t.status='active' AND asks_extend AND b.owner_id=:me)
-        ORDER BY COALESCE(last_at,t.created_at) DESC,t.id DESC''', dict(me=user_id)).fetchall()
+        WHERE t.deleted_at IS NULL AND (t.parent_id IS NULL OR b.deleted_at IS NULL)
+          AND (t.status='done' OR t.deadline>:now)
+          AND (t.owner_id=:me OR member OR (t.status='review' AND b.owner_id=:me AND b.status<>'done')
+               OR (t.status='active' AND asks_extend AND b.owner_id=:me))
+        ORDER BY COALESCE(last_at,t.created_at) DESC,t.id DESC''', dict(me=user_id, now=now())).fetchall()
     groups = {'yours': [], 'waiting': [], 'unclaimed': [], 'done': []}
     for task in rows:
         mine_to_do = task['status'] == 'active' and task['member']

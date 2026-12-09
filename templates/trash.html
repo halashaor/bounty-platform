@@ -1,0 +1,50 @@
+{% extends 'base.html' %}
+{% from 'components/icon.html' import icon %}
+{% from 'components/medal.html' import medal %}
+{% from 'components/ui.html' import big_tag, csrf %}
+{% from 'components/sections.html' import tabs with context %}
+{% block title %}回收站 · 結 YUI{% endblock %}
+{% block body_class %}page-mine page-trash{% endblock %}
+{% block content %}
+<div class="wrap mine">
+  {{ tabs('mine', 'tasks') }}
+  <a class="back" href="{{ url_for('mine') }}">{{ icon('back') }}回到我的任务</a>
+  <header class="mine-head">
+    <div>
+      <span class="label">回收站</span>
+      <div class="bigrow"><b class="big num">{{ items|length }}</b><span>个已删除的任务</span></div>
+      <p class="muted" style="margin-top:6px">只有任务发布人能看到和恢复自己删除的任务；移入回收站满 {{ trash_days }} 天会自动彻底清除。</p>
+    </div>
+    <div class="mine-actions">
+      <a class="btn btn-line btn-sm" href="{{ url_for('archive.board', scope='mine') }}">{{ icon('archive') }}归档任务{% if archived_total %} ({{ archived_total }}){% endif %}</a>
+    </div>
+  </header>
+
+  {% if items %}
+  <div class="mlist panel trash-list">
+    {% for task in items %}
+    <div class="trash-row">
+      <a class="trash-main" href="{{ url_for('detail', task_id=task.id) }}">
+        {{ medal(medal_key(task)) }}
+        <div class="mrow-main">
+          {% if task.kind == 'team' %}{{ big_tag('大任务') }}{% elif task.big_title %}{{ big_tag(task.big_title) }}{% endif %}
+          <b>{{ task.title }}</b>
+          <p>删除于 {{ task.deleted_at|date }} · 原状态「{{ statuses.get(task.status, task.status) }}」{% if task.pieces_trashed %} · 含 {{ task.pieces_trashed }} 份分工{% endif %} · 剩余 {{ task.days_left }} 天自动清除</p>
+        </div>
+      </a>
+      <div class="trash-ops">
+        <form method="post" action="{{ url_for('archive.restore_task', task_id=task.id) }}">{{ csrf() }}<button class="btn btn-line btn-sm">{{ icon('undo') }}恢复</button></form>
+        <form method="post" action="{{ url_for('archive.purge_task', task_id=task.id) }}">{{ csrf() }}<button class="btn btn-danger btn-sm">{{ icon('trash') }}彻底删除</button></form>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty panel">
+    <b>回收站是空的</b>
+    <span>你删掉的任务会先在这里保留 {{ trash_days }} 天，方便误删时恢复。</span>
+    <a class="btn btn-line btn-sm" href="{{ url_for('mine') }}">回到我的任务</a>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

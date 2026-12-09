@@ -4,9 +4,9 @@ import sqlite3
 
 from flask import Blueprint, abort, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException
-from . import cli_auth, discover, extend, notes, progress, tags, talk, teams
+from . import archive, cli_auth, discover, extend, notes, progress, tags, talk, teams
 from .db import connect
-from .service import InvalidAction, act, clap, create_task, STATUSES
+from .service import InvalidAction, act, clap, create_task, now, STATUSES
 
 api = Blueprint('mission_api', __name__, url_prefix='/api/v1')
 ACTIONS = ('claim', 'join', 'leave', 'submit', 'accept', 'return', 'comment')
@@ -95,13 +95,14 @@ def deadline(data, optional=False):
 
 
 def task(db, task_id):
-    row = db.execute('''SELECT t.*,o.name owner_name FROM tasks t JOIN users o ON o.id=t.owner_id WHERE t.id=?''',
-                     (task_id,)).fetchone()
+    row = db.execute('''SELECT t.*,o.name owner_name FROM tasks t JOIN users o ON o.id=t.owner_id
+        WHERE t.id=? AND t.deleted_at IS NULL''', (task_id,)).fetchone()
     if not row:
         abort(404, description='任务不存在。')
     result = dict(row)
     result['tags'] = discover.tags_by_task(db, [task_id])[task_id]
     result['members'] = teams.members_by_task(db, [task_id])[task_id]
+    result['archived'] = archive.is_expired(row)
     return result
 
 
@@ -111,7 +112,7 @@ def detail(task_id):
         result['events'] = [dict(r) for r in db.execute('''SELECT e.*,u.name user_name FROM events e
             JOIN users u ON u.id=e.user_id WHERE task_id=? ORDER BY e.id DESC LIMIT 50''', (task_id,))][::-1]
         result['extensions'] = [dict(r) for r in db.execute('SELECT * FROM extensions WHERE task_id=? ORDER BY id', (task_id,))]
-        pieces = [dict(r) for r in db.execute('SELECT id,title,status FROM tasks WHERE parent_id=? ORDER BY id', (task_id,))]
+        pieces = [dict(r) for r in db.execute('SELECT id,title,status FROM tasks WHERE parent_id=? AND deleted_at IS NULL ORDER BY id', (task_id,))]
         crews = teams.members_by_task(db, [piece['id'] for piece in pieces])
         result['pieces'] = [dict(piece, members=crews[piece['id']]) for piece in pieces]
     return result
@@ -151,7 +152,12 @@ def mine():
 def task_list():
     limit = integer(request.args.get('limit', '50'), 'limit', maximum=100)
     offset = integer(request.args.get('offset', '0'), 'offset', minimum=0)
-    clauses, values = [], []
+    clauses, values = ['t.deleted_at IS NULL'], []
+    archived = request.args.get('archived', '')
+    if archived in ('1', 'true'):
+        clauses.extend(["t.status<>'done'", 't.deadline<=?']); values.append(now())
+    elif archived not in ('all',):
+        clauses.append("(t.status='done' OR t.deadline>?)"); values.append(now())
     for key, allowed in [('status', STATUSES), ('kind', ('solo', 'team'))]:
         value = request.args.get(key)
         if value:
@@ -262,6 +268,12 @@ def split(task_id):
     values['deadline'] = deadline(data, optional=True)
     piece_id = teams.split(database(), task_id, g.user['id'], values, timezone.utc)
     return ok(detail(piece_id), 201)
+
+
+@api.delete('/tasks/<int:task_id>')
+def delete_task(task_id):
+    title, _ = archive.soft_delete(database(), task_id, g.user['id'])
+    return ok(dict(deleted=True, task_id=task_id, title=title, trash_days=archive.TRASH_DAYS))
 
 
 @api.post('/tasks/<int:task_id>/clap')

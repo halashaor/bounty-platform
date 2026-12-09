@@ -31,5 +31,8 @@
     <div class="big-grid">{% for item in done %}{{ team_card(item, loop.index0) }}{% endfor %}</div>
   </section>
   {% endif %}
+  {% if archived_big %}
+  <p class="also">另有 {{ archived_big }} 个已过期的大任务已收入<a class="also-archive" href="{{ url_for('archive.board', kind='team') }}">{{ icon('archive') }}归档任务</a></p>
+  {% endif %}
 </div>
 {% endblock %}

@@ -36,9 +36,11 @@ def label(term):
 
 def terms(db, user_id):
     """Every term from this person's first activity until now, newest first."""
-    first = db.execute('''SELECT MIN(at) FROM (SELECT awarded_at at FROM honors WHERE user_id=?
-        UNION ALL SELECT created_at FROM tasks WHERE owner_id=?
-        UNION ALL SELECT joined_at FROM task_members WHERE user_id=?)''', (user_id, user_id, user_id)).fetchone()[0]
+    first = db.execute('''SELECT MIN(at) FROM (
+        SELECT h.awarded_at at FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL
+        UNION ALL SELECT created_at FROM tasks WHERE owner_id=? AND deleted_at IS NULL
+        UNION ALL SELECT m.joined_at FROM task_members m JOIN tasks t ON t.id=m.task_id WHERE m.user_id=? AND t.deleted_at IS NULL)''',
+        (user_id, user_id, user_id)).fetchone()[0]
     current = term_of(datetime.now(timezone.utc))
     if not first:
         return [current]
@@ -64,14 +66,14 @@ def build(db, user_id, term):
             (SELECT body FROM events e WHERE e.task_id=h.task_id AND e.kind='accept' ORDER BY e.id DESC LIMIT 1) praise,
             (SELECT COUNT(*) FROM claps c WHERE c.task_id=h.task_id) claps
         FROM honors h JOIN tasks t ON t.id=h.task_id JOIN users u ON u.id=t.owner_id
-        WHERE h.user_id=? AND h.awarded_at>=? AND h.awarded_at<? ORDER BY h.awarded_at''', (user_id, *span)).fetchall()
+        WHERE h.user_id=? AND t.deleted_at IS NULL AND h.awarded_at>=? AND h.awarded_at<? ORDER BY h.awarded_at''', (user_id, *span)).fetchall()
     xp_of = lambda row: task_xp(row['medal_key']) + row['bonus']
-    before = sum(xp_of(row) for row in db.execute('SELECT medal_key,bonus FROM honors WHERE user_id=? AND awarded_at<?',
-                                                  (user_id, span[0])))
+    before = sum(xp_of(row) for row in db.execute('''SELECT h.medal_key,h.bonus FROM honors h JOIN tasks t ON t.id=h.task_id
+        WHERE h.user_id=? AND t.deleted_at IS NULL AND h.awarded_at<?''', (user_id, span[0])))
     gained = sum(xp_of(row) for row in awards)
     tags = Counter()
-    for row in db.execute('''SELECT x.tag FROM honors h JOIN task_tags x ON x.task_id=h.task_id
-            WHERE h.user_id=? AND h.awarded_at>=? AND h.awarded_at<?''', (user_id, *span)):
+    for row in db.execute('''SELECT x.tag FROM honors h JOIN tasks t ON t.id=h.task_id JOIN task_tags x ON x.task_id=h.task_id
+            WHERE h.user_id=? AND t.deleted_at IS NULL AND h.awarded_at>=? AND h.awarded_at<?''', (user_id, *span)):
         tags[row['tag']] += 1
     medals = Counter(row['medal_key'] for row in awards)
     helped = list(dict.fromkeys(row['owner'] for row in awards if row['owner_id'] != user_id))
@@ -84,14 +86,16 @@ def build(db, user_id, term):
         local = datetime.fromisoformat(row['awarded_at']).astimezone(TEAM_TZ)
         weeks[(local - timedelta(days=local.weekday())).date()] += 1
     best_week = max(weeks.items(), key=lambda item: (item[1], item[0]), default=None)
-    published = db.execute('''SELECT COUNT(*) FROM tasks t WHERE t.owner_id=? AND t.status='done' AND EXISTS
+    published = db.execute('''SELECT COUNT(*) FROM tasks t WHERE t.owner_id=? AND t.deleted_at IS NULL AND t.status='done' AND EXISTS
         (SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='accept' AND e.created_at>=? AND e.created_at<?)''',
                            (user_id, *span)).fetchone()[0]
     unlocked = [BY_KEY[row['key']] for row in db.execute(
         'SELECT key FROM titles_seen WHERE user_id=? AND seen_at>=? AND seen_at<? ORDER BY seen_at', (user_id, *span))
         if row['key'] in BY_KEY]
-    team = db.execute('''SELECT (SELECT COUNT(*) FROM events e WHERE e.kind='accept' AND e.created_at>=? AND e.created_at<?) done,
-        (SELECT COUNT(DISTINCT user_id) FROM honors WHERE awarded_at>=? AND awarded_at<?) people''', span + span).fetchone()
+    team = db.execute('''SELECT (SELECT COUNT(*) FROM events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.kind='accept' AND t.deleted_at IS NULL AND e.created_at>=? AND e.created_at<?) done,
+        (SELECT COUNT(DISTINCT h.user_id) FROM honors h JOIN tasks t ON t.id=h.task_id
+            WHERE t.deleted_at IS NULL AND h.awarded_at>=? AND h.awarded_at<?) people''', span + span).fetchone()
     lines = sum(db.execute(f'SELECT COUNT(*) FROM {table} WHERE user_id=? AND solved_at>=? AND solved_at<?', (user_id, *span)).fetchone()[0]
                 for table in ('lines_solved', 'daily_lines'))
     lines += db.execute('SELECT COALESCE(SUM(solved),0) FROM lines_tally WHERE user_id=? AND term=?', (user_id, term)).fetchone()[0]

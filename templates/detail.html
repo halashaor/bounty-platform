@@ -22,8 +22,21 @@
 {% set returns = events|selectattr('kind', 'equalto', 'return')|list %}
 {% set flow_names = {'open': '招人', 'active': '一起做', 'review': '待验收', 'done': '已完成'} if team else statuses %}
 {% set credited_ids = credited|map(attribute='id')|list %}
+{% set expired = is_expired(task) %}
 <div class="wrap detail">
-  <a class="back" href="{{ url_for('detail', task_id=big.id) if big else url_for('index') }}">{{ icon('back') }}{{ '回到大任务' if big else '回到发现' }}</a>
+  <a class="back" href="{{ url_for('archive.trash') if trashed else (url_for('detail', task_id=big.id) if big else (url_for('archive.board') if expired else url_for('index'))) }}">{{ icon('back') }}{{ '回到回收站' if trashed else ('回到大任务' if big else ('回到归档任务' if expired else '回到发现')) }}</a>
+  {% if trashed %}
+  <section class="trash-banner panel" role="status">
+    <div>
+      <b>这个任务已移入回收站</b>
+      <small>其他人已看不到它；还剩 {{ trash_days_left }} 天将自动彻底清除，期间可以随时恢复。</small>
+    </div>
+    <div class="trash-ops">
+      <form method="post" action="{{ url_for('archive.restore_task', task_id=task.id) }}">{{ csrf() }}<button class="btn btn-line btn-sm">{{ icon('undo') }}恢复任务</button></form>
+      <form method="post" action="{{ url_for('archive.purge_task', task_id=task.id) }}">{{ csrf() }}<button class="btn btn-danger btn-sm">{{ icon('trash') }}彻底删除</button></form>
+    </div>
+  </section>
+  {% endif %}
   {% if big %}
   <a class="big-crumb" href="{{ url_for('detail', task_id=big.id) }}">{{ medal(medal_key(big)) }}
     <span><small>从大任务拆出来的一份分工 · {{ big.owner_name }} 发布</small><b>{{ big.title }}</b></span>
@@ -44,6 +57,7 @@
         {% if task.urgency == 'urgent' %}<span>加急</span>{% endif %}
         {% if team %}<span>{{ '想要 ' ~ task.team_size ~ ' 人' if task.team_size else '人数不限' }}</span>{% endif %}
         <span>{{ flow_names[task.status] }}</span>
+        {% if trashed %}<span>回收站</span>{% elif expired %}<span>已归档</span>{% endif %}
         <span>{{ task.owner_name }} 发布</span>
         {% if ext_done %}<span>延期过 {{ ext_done|length }} 次</span>{% endif %}
         {% if shame_active %}<span>耻辱柱 {{ shame_active|length }} 人</span>{% endif %}
@@ -115,7 +129,7 @@
         {% else %}
         <p class="pieces-empty">还没拆分工。一起做的人商量好怎么分头干，就把其中一块拆出来：拆出来的分工就列在这里，谁都能接、也能几个人一起做，做的人各拿一枚勋章，也就加入了这个大任务。</p>
         {% endif %}
-        {% if task.status in ('open', 'active') and (member or owner) %}
+        {% if not trashed and task.status in ('open', 'active') and (member or owner) %}
         <details class="add-piece"{% if request.args.get('split') %} open{% endif %}>
           <summary>{{ icon('plus') }}拆出一份分工</summary>
           <form method="post" action="{{ url_for('split_task', task_id=task.id) }}">
@@ -153,15 +167,17 @@
           {% endfor %}
         </ol>
         {% else %}<p class="empty">还没有讨论。加入前有疑问，可以先在这里问。</p>{% endif %}
+        {% if not trashed %}
         <form class="comment" method="post" action="{{ url_for('task_action', task_id=task.id, action='comment') }}" data-action-form="comment">
           {{ csrf() }}<textarea name="body" required maxlength="10000" placeholder="{{ '加入前有疑问，可以先在这里问' if task.status == 'open' else '在这里讨论，相关的人都会看到' }}" aria-label="讨论内容"></textarea>
           <button class="btn btn-line">发表</button>
         </form>
+        {% endif %}
       </section>
 
       <section class="block panel talk-related" id="topics"><h2 class="sec">寄合<span>{{ topics|length }}</span><small>细聊技术、交接进度，可以单独开个话题，各自的 AI 也看得到</small></h2>
         {% if topics %}<ul class="talk-links">{% for item in topics %}<li><a href="{{ url_for('talk.thread', topic_id=item.id) }}">{{ icon('talk') }}<b>{{ item.title }}</b></a><small><span class="num">{{ item.posts }}</span> 条 · {{ item.last_at|date }}</small></li>{% endfor %}</ul>{% endif %}
-        <a class="btn btn-line btn-sm" href="{{ url_for('talk.new', task=task.id) }}">{{ icon('plus') }}就这个任务开个话题</a>
+        {% if not trashed %}<a class="btn btn-line btn-sm" href="{{ url_for('talk.new', task=task.id) }}">{{ icon('plus') }}就这个任务开个话题</a>{% endif %}
       </section>
     </div>
 
@@ -191,7 +207,9 @@
       {% endif %}
 
       {% set full = task.team_size and members|length >= task.team_size %}
-      {% if big and big.status == 'done' and task.status == 'open' %}
+      {% if trashed %}
+      <div class="act panel"><h3>已在回收站</h3><p>恢复后才能继续操作这个任务；超过 {{ trash_days }} 天会自动彻底清除。</p></div>
+      {% elif big and big.status == 'done' and task.status == 'open' %}
       <div class="act panel"><h3>不用做了</h3><p>大任务「{{ big.title }}」已经完成，这份分工没人接，就不用再做了。</p></div>
       {% elif task.status in ('open', 'active') and not member and seat_open %}
       <form class="act panel" method="post" action="{{ url_for('task_action', task_id=task.id, action='join') }}" data-action-form="claim">
@@ -309,6 +327,17 @@
           <p class="add-note shame-no-reason">选「逾期」或「未达到交付标准」无需填写理由，直接钉上即可。</p>
           <button class="btn btn-sm shame-btn-whip">钉上耻辱柱</button>
           <p class="add-note">钉上后所有人进这个任务页和「耻辱柱」都能看到动效，随时可以拔出钉子。</p>
+        </form>
+      </details>
+      {% endif %}
+
+      {% if not trashed and owner %}
+      <details class="add-piece delete-box" id="delete">
+        <summary>{{ icon('trash') }}删除任务</summary>
+        <form method="post" action="{{ url_for('archive.delete_task', task_id=task.id) }}">
+          {{ csrf() }}
+          <p class="add-note">移入回收站后，任务会立即从主页和所有列表中消失；{{ trash_days }} 天内可在回收站随时恢复。{% if team and pieces %}它拆出的 {{ pieces|length }} 份分工也会一并移入回收站。{% endif %}</p>
+          <button class="btn btn-danger btn-sm">{{ icon('trash') }}移入回收站</button>
         </form>
       </details>
       {% endif %}

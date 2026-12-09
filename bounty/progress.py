@@ -27,7 +27,8 @@ def level_info(xp):
 
 
 def person_progress(db, user_id):
-    rows_ = db.execute('SELECT medal_key,bonus FROM honors WHERE user_id=?', (user_id,)).fetchall()
+    rows_ = db.execute('''SELECT h.medal_key,h.bonus FROM honors h JOIN tasks t ON t.id=h.task_id
+        WHERE h.user_id=? AND t.deleted_at IS NULL''', (user_id,)).fetchall()
     keys = [row['medal_key'] for row in rows_]
     counts = {key: keys.count(key) for key in MEDALS}
     rows = {name: all(counts[key] for key in members) for name, (_, members) in ROWS.items()}
@@ -37,7 +38,7 @@ def person_progress(db, user_id):
 
 def everyone_levels(db):
     totals = {}
-    for row in db.execute('SELECT user_id,medal_key,bonus FROM honors'):
+    for row in db.execute('SELECT h.user_id,h.medal_key,h.bonus FROM honors h JOIN tasks t ON t.id=h.task_id WHERE t.deleted_at IS NULL'):
         totals[row['user_id']] = totals.get(row['user_id'], 0) + task_xp(row['medal_key']) + row['bonus']
     return {user_id: level_info(xp) for user_id, xp in totals.items()}
 
@@ -80,7 +81,7 @@ def bundle_for(db, start):
     name, slots = BUNDLES[start.astimezone(TEAM_TZ).isocalendar()[1] % len(BUNDLES)]
     honors = db.execute('''SELECT h.medal_key,h.awarded_at,u.name who,t.title FROM honors h
         JOIN users u ON u.id=h.user_id JOIN tasks t ON t.id=h.task_id
-        WHERE h.awarded_at>=? AND h.awarded_at<? ORDER BY h.awarded_at''',
+        WHERE t.deleted_at IS NULL AND h.awarded_at>=? AND h.awarded_at<? ORDER BY h.awarded_at''',
         (start.isoformat(), (start + timedelta(days=7)).isoformat())).fetchall()
     filled = _fill(slots, honors)
     return dict(name=name, slots=[dict(need=slot, label=SLOT_LABEL[slot], honor=honor) for slot, honor in zip(slots, filled)],
@@ -90,7 +91,8 @@ def bundle_for(db, start):
 def team_bundles(db):
     """This week's bundle, plus how many weekly bundles the team has completed in total (for the assembling picture)."""
     start = week_start()
-    first = db.execute('SELECT MIN(awarded_at) FROM honors').fetchone()[0]
+    first = db.execute('''SELECT MIN(h.awarded_at) FROM honors h JOIN tasks t ON t.id=h.task_id
+        WHERE t.deleted_at IS NULL''').fetchone()[0]
     completed = 0
     if first:
         week = week_start(datetime.fromisoformat(first))

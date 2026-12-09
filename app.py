@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from flask import Flask, abort, flash, g, redirect, render_template, render_template_string, request, session, url_for, jsonify
 from werkzeug.security import check_password_hash, generate_password_hash
-from bounty import alerts, blocks, cleanup, discover, extend, games, notes, progress, recap, shame, tags, talk, teams, titles, unlocks
+from bounty import alerts, archive, blocks, cleanup, discover, extend, games, notes, progress, recap, shame, tags, talk, teams, titles, unlocks
 from bounty.db import connect, initialize
 from bounty.honors import COLD_DAYS, EFFORT, IMPORTANCE, URGENCY, MEDALS, cold_bonus, medal_key, task_xp
 from bounty.service import (CATEGORIES, STATUSES, KINDS, MAX_INTERESTS, MAX_TEAM, TEAM_TZ, InvalidAction, act, clap,
@@ -18,11 +18,11 @@ PAGE_SIZE = 12
 # 轮到这个人的事（表别名 t，参数 :me）：自己加入了在做的任务、等他验收或回复延期的任务
 # （自己发布的，以及自己发布的大任务里拆出去、交上来的分工）
 CHECKER = alerts.CHECKER
-MY_TURN = f'''((t.status='active' AND t.id IN (SELECT task_id FROM task_members WHERE user_id=:me))
+MY_TURN = f'''(t.deleted_at IS NULL AND ((t.status='active' AND t.id IN (SELECT task_id FROM task_members WHERE user_id=:me))
     OR (t.status='review' AND {CHECKER.format(" AND status<>'done'")})
     OR (t.status='active' AND EXISTS (SELECT 1 FROM extensions x WHERE x.task_id=t.id AND x.status='pending')
         AND {CHECKER.format('')}
-        AND (t.parent_id IS NULL OR t.id NOT IN (SELECT task_id FROM task_members WHERE user_id=:me))))'''
+        AND (t.parent_id IS NULL OR t.id NOT IN (SELECT task_id FROM task_members WHERE user_id=:me)))))'''
 
 
 def due_label(deadline):
@@ -174,7 +174,8 @@ def create_app(config=None):
         if g.get('user'):
             with database() as db:
                 # 信箱里装两种东西：还没拆的勋章，和刚解锁、还没庆祝过的称号
-                extra['mailbox'] = db.execute('SELECT COUNT(*) FROM honors WHERE user_id=? AND seen_at IS NULL',
+                extra['mailbox'] = db.execute('''SELECT COUNT(*) FROM honors h JOIN tasks t ON t.id=h.task_id
+                    WHERE h.user_id=? AND h.seen_at IS NULL AND t.deleted_at IS NULL''',
                                               (g.user['id'],)).fetchone()[0] + len(titles.unseen(db, g.user['id']))
                 extra['play_new'] = unlocks.new_count(db, g.user['id'])
                 extra['my_title'] = titles.chosen_title(db, g.user['id'])
@@ -247,7 +248,8 @@ def create_app(config=None):
         unlock = request.args.get('unlock') == '1'
         batch, want_batch = (int(value) if value.isdigit() else 0
                              for value in (request.args.get('batch', '0'), request.args.get('wb', '0')))
-        clauses, params = ['t.parent_id IS NULL'], []   # 大任务拆出来的分工只在大任务里面列
+        ts = now()
+        clauses, params = ['t.parent_id IS NULL', 't.deleted_at IS NULL'], []   # 大任务拆出来的分工只在大任务里面列
         if scope in ('published', 'claimed'):
             if scope == 'published':
                 clauses.append('t.owner_id=?'); params.append(g.user['id'])
@@ -257,17 +259,21 @@ def create_app(config=None):
             clauses.append('t.id IN (SELECT task_id FROM task_tags WHERE tag=?)'); params.append(tag)
         if project:
             clauses.append('t.project=?'); params.append(project)
-        if status == 'open':   # 能接手的：没人做的小任务，和还缺人的大任务
+        if status == 'open':   # 能接手的：未过期、没人做的小任务，和还缺人的大任务
             clauses.append(teams.JOINABLE)
-        elif status in STATUSES:
-            clauses.append('t.status=?'); params.append(status)
+        elif status in ('active', 'review'):
+            clauses.extend(['t.status=?', 't.deadline>?']); params.extend([status, ts])
+        elif status == 'done':
+            clauses.append("t.status='done'")
+        else:   # 全部任务也不混入已过期归档任务
+            clauses.append("(t.status='done' OR t.deadline>?)"); params.append(ts)
         if effort in IMPORTANCE:
             clauses.append('t.importance=?'); params.append(effort)
         medal = request.args.get('medal', '')
         if medal in MEDALS:
             importance, urgency = medal.split('-')
             clauses.extend(['t.importance=?', 't.urgency=?', 't.owner_id<>?', 't.deadline>?'])
-            params.extend([importance, urgency, g.user['id'], now()])
+            params.extend([importance, urgency, g.user['id'], ts])
         if query:
             clauses.append('(t.title LIKE ? OR t.description LIKE ?)'); params.extend([f'%{query}%'] * 2)
         with database() as db:
@@ -279,17 +285,21 @@ def create_app(config=None):
                                " ORDER BY t.status='done', t.urgency='urgent' DESC, t.deadline, t.id DESC", params).fetchall()
             if unlock:
                 tasks = [task for task in tasks if medal_key(task) not in earned]
-            counts = {row['status']: row['n'] for row in db.execute('SELECT status,COUNT(*) n FROM tasks WHERE parent_id IS NULL GROUP BY status')}
+            counts = {row['status']: row['n'] for row in db.execute(
+                "SELECT status,COUNT(*) n FROM tasks WHERE parent_id IS NULL AND deleted_at IS NULL AND (status='done' OR deadline>?) GROUP BY status",
+                (ts,))}
             counts['open'] = db.execute(f'SELECT COUNT(*) FROM tasks t WHERE {teams.JOINABLE}').fetchone()[0]
+            archived_count = archive.archived_count(db)
             # 筛选条从现有任务里长出来：新标签、新项目一出现就能点
             top_tags = [row['tag'] for row in db.execute('''SELECT tag,COUNT(*) n FROM task_tags JOIN tasks t ON t.id=task_id
-                WHERE t.status='open' AND t.parent_id IS NULL GROUP BY tag ORDER BY n DESC,tag LIMIT 10''')]
+                WHERE t.deleted_at IS NULL AND t.status='open' AND t.deadline>? AND t.parent_id IS NULL
+                GROUP BY tag ORDER BY n DESC,tag LIMIT 10''', (ts,))]
             projects = [row['project'] for row in db.execute('''SELECT project,MAX(created_at) latest FROM tasks
-                WHERE project IS NOT NULL GROUP BY project ORDER BY latest DESC''')]
+                WHERE project IS NOT NULL AND deleted_at IS NULL GROUP BY project ORDER BY latest DESC''')]
             tags_of = discover.tags_by_task(db)
             lanes = picks_for(db, want_batch, batch)
-            hand = db.execute(f'SELECT t.* FROM tasks t WHERE {MY_TURN} AND t.parent_id IS NULL ORDER BY t.deadline LIMIT 3',
-                              dict(me=g.user['id'])).fetchall()
+            hand = db.execute(f'SELECT t.* FROM tasks t WHERE {MY_TURN} AND t.parent_id IS NULL AND t.deadline>:now ORDER BY t.deadline LIMIT 3',
+                              dict(me=g.user['id'], now=ts)).fetchall()
             big_list = teams.listing(db, g.user['id'])
             feed = discover.team_feed(db, g.user['id'])
             week = discover.week_summary(db, g.tz)
@@ -301,9 +311,10 @@ def create_app(config=None):
         unlockable = sum(1 for task in tasks if task['status'] == 'open' and medal_key(task) not in earned)
         return render_template('index.html', tasks=tasks, zones=zones, scope=scope, tag=tag, project=project, status=status,
                                query=query, effort=effort, unlock=unlock, batch=batch, want_batch=want_batch, counts=counts,
-                               hand=hand, feed=feed, week=week, bundles=bundles, earned_keys=earned, unlockable=unlockable,
-                               top_tags=top_tags, projects=projects, tags_of=tags_of, notes=notes, big_list=big_list,
-                               term=term, term_label=recap.label(term), term_left=term_left, **lanes)
+                               archived_count=archived_count, hand=hand, feed=feed, week=week, bundles=bundles,
+                               earned_keys=earned, unlockable=unlockable, top_tags=top_tags, projects=projects,
+                               tags_of=tags_of, notes=notes, big_list=big_list, term=term, term_label=recap.label(term),
+                               term_left=term_left, **lanes)
 
     def clap_notes(db):
         """鼓掌的回声：自上次来过之后，队友又为你完成的任务鼓了掌，就在首页留一张纸条（看过就收起来）。"""
@@ -312,7 +323,7 @@ def create_app(config=None):
         notes = db.execute('''SELECT t.id,t.title,COUNT(*) n,GROUP_CONCAT(u.name,'、') names,
                 (SELECT COUNT(*) FROM claps a WHERE a.task_id=t.id) total
             FROM claps c JOIN tasks t ON t.id=c.task_id JOIN users u ON u.id=c.user_id
-            WHERE t.id IN (SELECT task_id FROM honors WHERE user_id=?) AND c.created_at>? AND c.created_at>?
+            WHERE t.deleted_at IS NULL AND t.id IN (SELECT task_id FROM honors WHERE user_id=?) AND c.created_at>? AND c.created_at>?
             GROUP BY t.id ORDER BY MAX(c.created_at) DESC''', (g.user['id'], seen, recent)).fetchall()
         if notes:
             with database(write=True) as writer:
@@ -366,7 +377,9 @@ def create_app(config=None):
     def mine():
         with database() as db:
             groups = discover.my_tasks(db, g.user['id'])
-        return render_template('mine.html', groups=groups)
+            my_archived = archive.archived_count(db, g.user['id'])
+            my_trash = archive.trash_count(db, g.user['id'])
+        return render_template('mine.html', groups=groups, my_archived=my_archived, my_trash=my_trash)
 
     @app.route('/tasks/new', methods=['GET', 'POST'])
     @login_required
@@ -397,7 +410,7 @@ def create_app(config=None):
                 flash(str(error), 'error')
         with database() as db:
             team_tags = tags.listing(db)
-            projects = [row['project'] for row in db.execute('SELECT DISTINCT project FROM tasks WHERE project IS NOT NULL ORDER BY project')]
+            projects = [row['project'] for row in db.execute('SELECT DISTINCT project FROM tasks WHERE project IS NOT NULL AND deleted_at IS NULL ORDER BY project')]
             people = db.execute('SELECT id,name FROM users WHERE id<>? ORDER BY name', (g.user['id'],)).fetchall()
         kind = request.form.get('kind') or ('team' if request.args.get('kind') == 'team' else 'solo')
         return render_template('new.html', team_tags=team_tags, projects=projects, picked=request.form.getlist('tags'),
@@ -410,7 +423,7 @@ def create_app(config=None):
         with database() as db:
             listing = tags.listing(db)
             loose = [row['tag'] for row in db.execute('''SELECT DISTINCT x.tag FROM task_tags x JOIN tasks t ON t.id=x.task_id
-                WHERE t.status<>'done' AND x.tag NOT IN (SELECT name FROM org_tags) ORDER BY x.tag''')]
+                WHERE t.deleted_at IS NULL AND t.status<>'done' AND x.tag NOT IN (SELECT name FROM org_tags) ORDER BY x.tag''')]
         return render_template('team_tags.html', listing=listing, loose=loose, note_limit=tags.NOTE_LIMIT)
 
     def tag_action(action, message):
@@ -456,7 +469,7 @@ def create_app(config=None):
                     (SELECT body FROM events e WHERE e.task_id=h.task_id AND e.kind='accept' ORDER BY e.id DESC LIMIT 1) praise,
                     (SELECT COUNT(*) FROM claps c WHERE c.task_id=h.task_id) claps
                 FROM honors h JOIN tasks t ON t.id=h.task_id JOIN users u ON u.id=t.owner_id
-                WHERE h.user_id=? ORDER BY h.awarded_at DESC,h.task_id DESC''', (g.user['id'],)).fetchall()
+                WHERE h.user_id=? AND t.deleted_at IS NULL ORDER BY h.awarded_at DESC,h.task_id DESC''', (g.user['id'],)).fetchall()
             featured = [row['medal_key'] for row in db.execute(
                 'SELECT medal_key FROM featured_honors WHERE user_id=? ORDER BY slot', (g.user['id'],))]
             stats = discover.person_stats(db, g.user['id'])
@@ -466,7 +479,8 @@ def create_app(config=None):
                 shown = [row['medal_key'] for row in db.execute(
                     'SELECT medal_key FROM featured_honors WHERE user_id=? ORDER BY slot', (user['id'],))]
                 kinds = [row['medal_key'] for row in db.execute(
-                    'SELECT medal_key,COUNT(*) n FROM honors WHERE user_id=? GROUP BY medal_key ORDER BY n DESC', (user['id'],))]
+                    'SELECT h.medal_key,COUNT(*) n FROM honors h JOIN tasks t ON t.id=h.task_id '
+                    'WHERE h.user_id=? AND t.deleted_at IS NULL GROUP BY h.medal_key ORDER BY n DESC', (user['id'],))]
                 team.append(dict(id=user['id'], name=user['name'], featured=shown or kinds[:3],
                                  level=levels.get(user['id'], progress.level_info(0)),
                                  title=titles.chosen_title(db, user['id']), complete=len(kinds) == len(MEDALS),
@@ -479,7 +493,8 @@ def create_app(config=None):
             interests = [row['tag'] for row in db.execute('SELECT tag FROM interests WHERE user_id=? ORDER BY rowid', (g.user['id'],))]
             title_board = titles.board(db, g.user['id'])
             together = teams.together(db, g.user['id'])
-            first_task = db.execute('SELECT task_id FROM honors WHERE user_id=? ORDER BY awarded_at,task_id LIMIT 1',
+            first_task = db.execute('''SELECT h.task_id FROM honors h JOIN tasks t ON t.id=h.task_id
+                WHERE h.user_id=? AND t.deleted_at IS NULL ORDER BY h.awarded_at,h.task_id LIMIT 1''',
                                     (g.user['id'],)).fetchone()
             # 还没拿到的勋章，告诉他现在有几个任务能拿到
             can_get = {key: 0 for key in MEDALS}
@@ -537,7 +552,8 @@ def create_app(config=None):
                 raise InvalidAction('最多展示三种已获得的勋章。')
             with database(write=True) as db:
                 earned = {row['medal_key'] for row in db.execute(
-                    'SELECT medal_key FROM honors WHERE user_id=?', (g.user['id'],))}
+                    'SELECT h.medal_key FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL',
+                    (g.user['id'],))}
                 if any(key not in earned for key in keys):
                     raise InvalidAction('只能展示自己已获得的勋章。')
                 db.execute('DELETE FROM featured_honors WHERE user_id=?', (g.user['id'],))
@@ -556,7 +572,7 @@ def create_app(config=None):
             awards = db.execute("""SELECT h.task_id,h.medal_key,h.bonus,t.title,t.importance,t.cold,t.kind,u.name owner,
                     (SELECT body FROM events e WHERE e.task_id=h.task_id AND e.kind='accept' ORDER BY e.id DESC LIMIT 1) praise
                 FROM honors h JOIN tasks t ON t.id=h.task_id JOIN users u ON u.id=t.owner_id
-                WHERE h.user_id=? AND h.seen_at IS NULL ORDER BY h.awarded_at,h.task_id LIMIT 12""", (g.user['id'],)).fetchall()
+                WHERE h.user_id=? AND h.seen_at IS NULL AND t.deleted_at IS NULL ORDER BY h.awarded_at,h.task_id LIMIT 12""", (g.user['id'],)).fetchall()
             db.executemany('UPDATE honors SET seen_at=? WHERE task_id=? AND user_id=?',
                            [(now(), row['task_id'], g.user['id']) for row in awards])
             after = progress.person_progress(db, g.user['id'])
@@ -609,7 +625,8 @@ def create_app(config=None):
         with database() as db:
             active = teams.listing(db, g.user['id'])
             done = teams.listing(db, g.user['id'], ('done',))
-        return render_template('big_list.html', active=active, done=done)
+            archived_big = archive.archived_count(db, kind='team')
+        return render_template('big_list.html', active=active, done=done, archived_big=archived_big)
 
     @app.get('/big/new')
     def new_big():
@@ -854,19 +871,22 @@ def create_app(config=None):
         with database() as db:
             task = db.execute('''SELECT t.*,u.name owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?''',
                               (task_id,)).fetchone()
-            if not task:
+            if not task or (task['deleted_at'] is not None and task['owner_id'] != g.user['id']):
                 abort(404)
+            trashed = task['deleted_at'] is not None
+            trash_days_left = archive.days_left_in_trash(task['deleted_at']) if trashed else 0
             team = task['kind'] == 'team'
             # 拆出来的分工：它属于哪个大任务
             big = None
             if task['parent_id']:
                 big = db.execute('''SELECT t.*,u.name owner_name FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.id=?''',
                                  (task['parent_id'],)).fetchone()
-                big = dict(big, members=teams.members_by_task(db, [big['id']])[big['id']])
+                if big:
+                    big = dict(big, members=teams.members_by_task(db, [big['id']])[big['id']])
             # 一起做的人、拆出来的分工（只有大任务有）和各自在做的人、这次发了勋章的人
             members = teams.members_by_task(db, [task_id])[task_id]
             pieces = db.execute('''SELECT t.*,u.name owner_name FROM tasks t JOIN users u ON u.id=t.owner_id
-                WHERE t.parent_id=? ORDER BY t.id''', (task_id,)).fetchall() if team else []
+                WHERE t.parent_id=? AND t.deleted_at IS NULL ORDER BY t.id''', (task_id,)).fetchall() if team and not trashed else []
             piece_crews = teams.members_by_task(db, [piece['id'] for piece in pieces])
             credited = [dict(row) for row in db.execute('''SELECT h.user_id id,u.name,h.awarded_at FROM honors h
                 JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.user_id''', (task_id,))]
@@ -877,24 +897,26 @@ def create_app(config=None):
                                (g.user['id'], task_id)).fetchone()
             earned = discover.earned_keys(db, g.user['id'])
             # 新人第一单：一起做的人里有还没拿过勋章的，提醒验收的人多给一点鼓励；做完后标出谁拿到了第一枚
-            newcomers = [person['name'] for person in members if task['status'] in ('active', 'review')
+            newcomers = [person['name'] for person in members if not trashed and task['status'] in ('active', 'review')
                          and person['id'] != g.user['id'] and not db.execute(
-                             'SELECT 1 FROM honors WHERE user_id=?', (person['id'],)).fetchone()]
-            debuts = [person['name'] for person in credited if not db.execute(
-                'SELECT 1 FROM honors WHERE user_id=? AND (awarded_at<? OR (awarded_at=? AND task_id<?))',
+                             'SELECT 1 FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL',
+                             (person['id'],)).fetchone()]
+            debuts = [person['name'] for person in credited if not trashed and not db.execute(
+                'SELECT 1 FROM honors h JOIN tasks t ON t.id=h.task_id WHERE h.user_id=? AND t.deleted_at IS NULL '
+                'AND (h.awarded_at<? OR (h.awarded_at=? AND h.task_id<?))',
                 (person['id'], person['awarded_at'], person['awarded_at'], task_id)).fetchone()]
             piece_tags = discover.tags_by_task(db, [piece['id'] for piece in pieces])
             team_tags = [row[0] for row in db.execute('SELECT name FROM org_tags ORDER BY position,name')] if team else []
-            ext_pending = extend.pending(db, task_id)
+            ext_pending = None if trashed else extend.pending(db, task_id)
             ext_done = extend.approved(db, task_id)
-            ext_checker = extend.checker(db, task, g.user['id'])
-            shame_active = shame.active_for_task(db, task_id, g.user['id'])
-            shame_can_manage = shame.can_manage(db, task, g.user['id'])
+            ext_checker = False if trashed else extend.checker(db, task, g.user['id'])
+            shame_active = [] if trashed else shame.active_for_task(db, task_id, g.user['id'])
+            shame_can_manage = False if trashed else shame.can_manage(db, task, g.user['id'])
             shame_candidates = shame.candidates(db, task, g.user['id']) if shame_can_manage else []
             shame_default_kind = shame.default_kind(db, task) if shame_can_manage else 'overdue'
             topics = talk.for_task(db, task_id)
             why = []
-            if task['owner_id'] != g.user['id'] and task['status'] in ('open', 'active'):
+            if not trashed and task['owner_id'] != g.user['id'] and task['status'] in ('open', 'active'):
                 # 详情页按分量从高到低说理由（推荐卡上为了三张不重样，第一句会换）
                 why = next((pick['ranked'] for pick in discover.recommend(db, g.user['id'], limit=100)
                             if pick['task']['id'] == task_id), [])
@@ -902,17 +924,18 @@ def create_app(config=None):
         if feedback and feedback['task_id'] != task_id:
             feedback = None
         member = any(person['id'] == g.user['id'] for person in members)
-        seat_open = task['status'] in ('open', 'active') and task['deadline'] > now() and \
+        seat_open = not trashed and task['status'] in ('open', 'active') and task['deadline'] > now() and \
             (not task['team_size'] or len(members) < task['team_size'])
         return render_template('detail.html', task=task, events=events, award=award, feedback=feedback, tags=tags, big=big,
                                claps=claps, new_kind=medal_key(task) not in earned, why=why[:3], newcomers=newcomers,
                                debuts=debuts, team=team, members=members, member=member, seat_open=seat_open,
                                pieces=pieces, piece_crews=piece_crews, piece_tags=piece_tags, team_tags=team_tags,
                                credited=credited, topics=topics, ext_pending=ext_pending, ext_done=ext_done, ext_checker=ext_checker,
-                               ext_ask=task['status'] == 'active' and member and not ext_checker,
-                               ext_push=ext_checker and task['status'] in ('open', 'active'),
+                               ext_ask=not trashed and task['status'] == 'active' and member and not ext_checker,
+                               ext_push=not trashed and ext_checker and task['status'] in ('open', 'active'),
                                shame_active=shame_active, shame_can_manage=shame_can_manage,
                                shame_candidates=shame_candidates, shame_default_kind=shame_default_kind,
+                               trashed=trashed, trash_days_left=trash_days_left,
                                pieces_busy=sum(piece['status'] in ('active', 'review') for piece in pieces))
 
     @app.post('/tasks/<int:task_id>/extend/<move>')
@@ -998,6 +1021,7 @@ def create_app(config=None):
     notes.install(app)
     alerts.install(app)
     shame.install(app)
+    archive.install(app)
     return app
 
 

@@ -291,6 +291,11 @@ def initialize(path):
         if 'parent_id' not in task_columns:   # 从大任务里拆出来的分工：属于哪个大任务
             db.execute('ALTER TABLE tasks ADD COLUMN parent_id INTEGER REFERENCES tasks(id)')
         db.execute('CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent_id)')
+        if 'deleted_at' not in task_columns:   # 软删除时间戳：进入 7 天回收站，到期由定期清理彻底清除
+            db.execute('ALTER TABLE tasks ADD COLUMN deleted_at TEXT')
+        if 'deleted_by' not in task_columns:
+            db.execute('ALTER TABLE tasks ADD COLUMN deleted_by INTEGER REFERENCES users(id)')
+        db.execute('CREATE INDEX IF NOT EXISTS tasks_by_deleted ON tasks(deleted_at)')
         if 'bonus' not in {row['name'] for row in db.execute('PRAGMA table_info(honors)')}:
             db.execute('ALTER TABLE honors ADD COLUMN bonus INTEGER NOT NULL DEFAULT 0')
         if {row['name']: row['pk'] for row in db.execute('PRAGMA table_info(honors)')}.get('user_id') == 0:

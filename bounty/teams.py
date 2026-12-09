@@ -10,9 +10,11 @@ from .service import InvalidAction, insert_task, now, parse_deadline
 
 MAX_PIECES = 30
 NOTE_LIMIT = 200
-# 「发现」里还能接手的任务（表别名 t）：没人做的，或者在做、人还没满的（小任务不限人数，大任务可能限）。
+SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%S+00:00','now')"
+# 「发现」里还能接手的任务（表别名 t）：未删除、未过截止时间、没人做的，或者在做且人还没满的（小任务不限人数，大任务可能限）。
 # 大任务拆出来的分工不算：它们只在大任务里面接。
-JOINABLE = '''(t.parent_id IS NULL AND (t.status='open' OR (t.status='active' AND (t.team_size IS NULL
+JOINABLE = f'''(t.deleted_at IS NULL AND t.parent_id IS NULL AND t.deadline>{SQL_NOW}
+    AND (t.status='open' OR (t.status='active' AND (t.team_size IS NULL
     OR (SELECT COUNT(*) FROM task_members m WHERE m.task_id=t.id) < t.team_size))))'''
 
 
@@ -28,7 +30,7 @@ def split(path, task_id, user_id, row, tz=None):
         raise InvalidAction('给分工选一个分量。')
     importance, urgency = row['kind'].split('-')
     with connect(path, write=True) as db:
-        task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute('SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
         if not task or task['kind'] != 'team':
             raise InvalidAction('只有大任务能拆分工。')
         if task['status'] not in ('open', 'active'):
@@ -36,7 +38,7 @@ def split(path, task_id, user_id, row, tz=None):
         if task['owner_id'] != user_id and not db.execute('SELECT 1 FROM task_members WHERE task_id=? AND user_id=?',
                                                            (task_id, user_id)).fetchone():
             raise InvalidAction('先加入这个大任务，才能拆分工。')
-        if db.execute('SELECT COUNT(*) FROM tasks WHERE parent_id=?', (task_id,)).fetchone()[0] >= MAX_PIECES:
+        if db.execute('SELECT COUNT(*) FROM tasks WHERE parent_id=? AND deleted_at IS NULL', (task_id,)).fetchone()[0] >= MAX_PIECES:
             raise InvalidAction(f'一个大任务最多拆 {MAX_PIECES} 份分工。')
         tag = (row.get('tag') or '').strip()
         if not db.execute('SELECT 1 FROM org_tags WHERE name=?', (tag,)).fetchone():
@@ -70,7 +72,7 @@ def share_counts(db, task_ids):
     if task_ids:
         for row in db.execute(f'''SELECT parent_id,SUM(status='done') done,COUNT(*) total,
                 SUM(status='open' AND deadline>?) waiting FROM tasks
-                WHERE parent_id IN ({','.join('?' * len(task_ids))}) GROUP BY parent_id''', [now(), *task_ids]):
+                WHERE parent_id IN ({','.join('?' * len(task_ids))}) AND deleted_at IS NULL GROUP BY parent_id''', [now(), *task_ids]):
             counts[row['parent_id']] = (row['done'], row['total'], row['waiting'])
     return counts
 
@@ -79,11 +81,16 @@ def listing(db, viewer_id, statuses=('open', 'active', 'review')):
     """Team tasks with who is in them and their shares. Ones you are in or published come first, then ones you
     can still join, then by deadline; finished ones newest first."""
     marks = ','.join('?' * len(statuses))
+    extra, params = '', [viewer_id, *statuses]
+    if statuses != ('done',):
+        extra = ' AND t.deadline>?'
+        params.append(now())
     rows = db.execute(f'''SELECT t.*,u.name owner_name,
             EXISTS(SELECT 1 FROM task_members m WHERE m.task_id=t.id AND m.user_id=?) joined,
             (SELECT MAX(e.created_at) FROM events e WHERE e.task_id=t.id AND e.kind='accept') done_at
-        FROM tasks t JOIN users u ON u.id=t.owner_id WHERE t.kind='team' AND t.status IN ({marks})''',
-                      (viewer_id, *statuses)).fetchall()
+        FROM tasks t JOIN users u ON u.id=t.owner_id
+        WHERE t.deleted_at IS NULL AND t.kind='team' AND t.status IN ({marks}){extra}''',
+                      params).fetchall()
     ids = [row['id'] for row in rows]
     members, shares = members_by_task(db, ids), share_counts(db, ids)
     items = []
@@ -103,7 +110,7 @@ def together(db, user_id):
     rows = db.execute('''SELECT h.*,t.title,t.owner_id,u.name owner_name,
             (SELECT body FROM events e WHERE e.task_id=t.id AND e.kind='accept' ORDER BY e.id DESC LIMIT 1) praise
         FROM honors h JOIN tasks t ON t.id=h.task_id JOIN users u ON u.id=t.owner_id
-        WHERE h.user_id=? AND t.kind='team' ORDER BY h.awarded_at DESC,h.task_id DESC''', (user_id,)).fetchall()
+        WHERE h.user_id=? AND t.kind='team' AND t.deleted_at IS NULL ORDER BY h.awarded_at DESC,h.task_id DESC''', (user_id,)).fetchall()
     crew = {}
     for row in db.execute(f'''SELECT h.task_id,u.id,u.name FROM honors h JOIN users u ON u.id=h.user_id
             WHERE h.task_id IN ({','.join('?' * len(rows))}) ORDER BY u.id''', [row['task_id'] for row in rows]) if rows else ():

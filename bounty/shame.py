@@ -24,14 +24,15 @@ def can_manage(db, task, user_id):
     if task['owner_id'] == user_id:
         return True
     if task['parent_id']:
-        parent = db.execute("SELECT owner_id FROM tasks WHERE id=? AND kind='team'", (task['parent_id'],)).fetchone()
+        parent = db.execute("SELECT owner_id FROM tasks WHERE id=? AND kind='team' AND deleted_at IS NULL",
+                            (task['parent_id'],)).fetchone()
         if parent and parent['owner_id'] == user_id:
             return True
     return False
 
 
 def _task(db, task_id):
-    task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+    task = db.execute('SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
     if not task:
         raise InvalidAction('任务不存在。')
     return task
@@ -131,7 +132,8 @@ def lift(path, pin_id, actor_id, note=''):
 
 def lash(path, pin_id):
     with connect(path, write=True) as db:
-        row = db.execute("SELECT id,status FROM shame_pins WHERE id=?", (pin_id,)).fetchone()
+        row = db.execute('''SELECT s.id,s.status FROM shame_pins s JOIN tasks t ON t.id=s.task_id
+            WHERE s.id=? AND t.deleted_at IS NULL''', (pin_id,)).fetchone()
         if not row or row['status'] != 'active':
             raise InvalidAction('这条记录已经不在耻辱柱上了。')
         db.execute("UPDATE shame_pins SET lashes=lashes+1 WHERE id=? AND status='active'", (pin_id,))
@@ -172,29 +174,31 @@ def _decorate(rows, viewer_id=None):
 
 
 def active_for_task(db, task_id, viewer_id=None):
-    rows = db.execute(_PIN_SELECT + " WHERE s.task_id=? AND s.status='active' ORDER BY s.id DESC",
+    rows = db.execute(_PIN_SELECT + " WHERE s.task_id=? AND s.status='active' AND t.deleted_at IS NULL ORDER BY s.id DESC",
                       (task_id,)).fetchall()
     return _decorate(rows, viewer_id)
 
 
 def active_all(db, viewer_id=None):
-    rows = db.execute(_PIN_SELECT + " WHERE s.status='active' ORDER BY s.id DESC").fetchall()
+    rows = db.execute(_PIN_SELECT + " WHERE s.status='active' AND t.deleted_at IS NULL ORDER BY s.id DESC").fetchall()
     return _decorate(rows, viewer_id)
 
 
 def recent_lifted(db, limit=20):
-    rows = db.execute(_PIN_SELECT + " WHERE s.status='lifted' ORDER BY s.lifted_at DESC,s.id DESC LIMIT ?",
+    rows = db.execute(_PIN_SELECT + " WHERE s.status='lifted' AND t.deleted_at IS NULL ORDER BY s.lifted_at DESC,s.id DESC LIMIT ?",
                       (limit,)).fetchall()
     return _decorate(rows)
 
 
 def active_count(db):
-    return db.execute("SELECT COUNT(*) FROM shame_pins WHERE status='active'").fetchone()[0]
+    return db.execute('''SELECT COUNT(*) FROM shame_pins s JOIN tasks t ON t.id=s.task_id
+        WHERE s.status='active' AND t.deleted_at IS NULL''').fetchone()[0]
 
 
 def latest_active(db):
     """最新一个还在柱上的编号。「大家」的小点只在有人新上柱、这台设备还没看过耻辱柱页时亮，不是有人在柱上就一直亮。"""
-    return db.execute("SELECT COALESCE(MAX(id),0) FROM shame_pins WHERE status='active'").fetchone()[0]
+    return db.execute('''SELECT COALESCE(MAX(s.id),0) FROM shame_pins s JOIN tasks t ON t.id=s.task_id
+        WHERE s.status='active' AND t.deleted_at IS NULL''').fetchone()[0]
 
 
 def _safe_next(raw, fallback):
