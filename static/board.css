@@ -1444,3 +1444,30 @@ html:not([data-motion="off"]) .crew-art .wave{animation:wave-drop 560ms var(--po
   .together-art{height:84px}
   .pick-new{min-height:0}
 }
+
+/* 归档任务与删除回收站 */
+.also-archive{display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
+.also-archive svg{width:14px;height:14px}
+.archive-entry{white-space:nowrap}
+.mine-actions,.archive-actions,.trash-ops{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.archive-page{display:grid;gap:18px;padding-top:20px;padding-bottom:80px}
+.archive-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.archive-head h1{margin-top:4px;font-size:28px;line-height:1.25;display:flex;align-items:center;gap:10px}
+.archive-head p{max-width:46em;margin-top:6px;color:var(--sub)}
+.archive-filter{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.archive-cards{margin-top:4px}
+.btn-danger{background:#D93848;border-color:#D93848;color:#fff}
+.btn-danger:hover{background:#B82736;border-color:#B82736;color:#fff}
+.delete-box summary{color:#B82736}
+.trash-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:16px 20px;background:#FFF4F5;border-color:#F2C4CA}
+.trash-banner b{display:block;font-size:15.5px;color:#9B1C28}
+.trash-banner small{display:block;margin-top:4px;color:var(--sub)}
+.trash-list{display:grid}
+.trash-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 18px;border-bottom:1px solid var(--line)}
+.trash-row:last-child{border-bottom:0}
+.trash-main{display:flex;align-items:center;gap:14px;flex:1;min-width:0;color:inherit;text-decoration:none}
+.trash-main .medal{width:38px;height:38px;flex:none}
+@media(max-width:760px){
+  .trash-row{flex-direction:column;align-items:stretch;gap:12px}
+  .trash-ops{justify-content:flex-end}
+}

@@ -8,11 +8,13 @@ request of the day starts it) and can be run by hand with `manage.py cleanup`.
 - 一笔画: once a day's levels can no longer be caught up on, its records become a per-term count in lines_tally
   (the title and the term recap only need how many).
 - 「不感兴趣」 marks on tasks that are finished or past their deadline (those are never recommended again).
+- 回收站 tasks that have been deleted for more than 7 days (purge_expired).
 """
 import sqlite3
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from . import archive
 from .db import connect
 from .games import recent_days, today
 from .recap import term_of
@@ -72,5 +74,9 @@ def sweep(db, moment):
 
     removed['dismissals'] = db.execute('''DELETE FROM dismissals WHERE task_id IN
         (SELECT id FROM tasks WHERE status='done' OR deadline<?)''', (stamp(0),)).rowcount
+
+    purged = archive.purge_expired(db, moment)
+    if purged:
+        removed['purged_tasks'] = purged
 
     return removed

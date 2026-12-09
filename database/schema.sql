@@ -2,6 +2,7 @@
 -- Columns that bounty/db.py adds to older databases on startup:
 --   tasks.project TEXT, tasks.cold INTEGER NOT NULL DEFAULT 0, tasks.kind TEXT NOT NULL DEFAULT 'solo',
 --   tasks.team_size INTEGER, tasks.parent_id INTEGER REFERENCES tasks(id) (plus the index tasks_by_parent ON tasks(parent_id))
+--   tasks.deleted_at TEXT, tasks.deleted_by INTEGER REFERENCES users(id) (plus the index tasks_by_deleted ON tasks(deleted_at))
 --   honors.bonus INTEGER NOT NULL DEFAULT 0
 --   users.title_key TEXT, users.notes_seen_at TEXT, users.play_seen TEXT NOT NULL DEFAULT ''
 --   game_runs.mode TEXT NOT NULL DEFAULT 'normal'

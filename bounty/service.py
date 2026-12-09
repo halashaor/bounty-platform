@@ -15,7 +15,8 @@ TEAM_TZ = timezone(timedelta(hours=float(os.environ.get('BOUNTY_TZ_OFFSET', '8')
 STATUSES = {'open': '待认领', 'active': '进行中', 'review': '待验收', 'done': '已完成'}
 KINDS = {'claim': '认领任务', 'submit': '提交成果', 'accept': '验收通过', 'return': '退回修改', 'comment': '讨论', 'settle': '历史结算记录',
          'join': '加入', 'leave': '退出', 'split': '拆出分工', 'extend_ask': '申请延期', 'extend': '延期',
-         'extend_no': '没同意延期', 'assign': '指定', 'shame_pin': '钉上耻辱柱', 'shame_unpin': '拔出耻辱柱'}
+         'extend_no': '没同意延期', 'assign': '指定', 'shame_pin': '钉上耻辱柱', 'shame_unpin': '拔出耻辱柱',
+         'delete': '移入回收站', 'restore': '恢复任务'}
 # 谁在做都记在 task_members：小任务谁看到了想做就加入，不限人数；大任务也是加入，可以限人数（在这个范围里），
 # 还能拆出分工。一起做的任何一个人都能交，发布者验收时选给谁发勋章
 MAX_TEAM = 20
@@ -187,7 +188,7 @@ def act(path, task_id, user_id, action, body='', credit=None):
     if len(body) > 10000:
         raise InvalidAction('内容不能超过 10000 字。')
     with connect(path, write=True) as db:
-        task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute('SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
         if not task:
             raise InvalidAction('任务不存在。')
         owner = task['owner_id'] == user_id
@@ -195,7 +196,7 @@ def act(path, task_id, user_id, action, body='', credit=None):
         team = task['kind'] == 'team'
         members = members_of(db, task_id)
         # 从大任务里拆出来的分工：大任务的发布者也能验收
-        parent = db.execute('SELECT * FROM tasks WHERE id=?', (task['parent_id'],)).fetchone() if task['parent_id'] else None
+        parent = db.execute('SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL', (task['parent_id'],)).fetchone() if task['parent_id'] else None
         lead = bool(parent) and parent['owner_id'] == user_id
         if action == 'claim':   # 旧的「认领」：小任务就是加入
             if team:
@@ -225,7 +226,7 @@ def act(path, task_id, user_id, action, body='', credit=None):
         elif action == 'submit':
             if user_id not in members or status != 'active' or not body:
                 raise InvalidAction('只有一起做的人能提交，成果说明不能为空。')
-            if db.execute("SELECT 1 FROM tasks WHERE parent_id=? AND status IN ('active','review')", (task_id,)).fetchone():
+            if db.execute("SELECT 1 FROM tasks WHERE parent_id=? AND deleted_at IS NULL AND status IN ('active','review')", (task_id,)).fetchone():
                 raise InvalidAction('还有拆出去的分工在做，等它们交上来再提交。')
             if members == [task['owner_id']] and not (parent and parent['owner_id'] != task['owner_id']):
                 raise InvalidAction('只有你自己在做，交上来没人能给你验收；等别人加入再交。')
@@ -261,7 +262,7 @@ def act(path, task_id, user_id, action, body='', credit=None):
 def clap(path, task_id, user_id):
     """Teammates applaud a finished task once each; the people who did it cannot applaud themselves."""
     with connect(path, write=True) as db:
-        task = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute('SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
         if not task or task['status'] != 'done':
             raise InvalidAction('只能为已完成的任务鼓掌。')
         if user_id in members_of(db, task_id) or db.execute('SELECT 1 FROM honors WHERE task_id=? AND user_id=?',
@@ -286,6 +287,6 @@ def set_interests(path, user_id, raw):
 def dismiss(path, task_id, user_id):
     """"Not for me": hides the task from this person's picks and lowers similar tags a little."""
     with connect(path, write=True) as db:
-        if not db.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone():
+        if not db.execute('SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone():
             raise InvalidAction('任务不存在。')
         db.execute('INSERT OR IGNORE INTO dismissals (user_id,task_id,created_at) VALUES (?,?,?)', (user_id, task_id, now()))

@@ -10,23 +10,23 @@ from . import notes, talk
 from .db import connect
 
 # 谁来验收：任务的发布者；分工由所属大任务的发布者验收
-CHECKER = "(t.owner_id=:me OR t.parent_id IN (SELECT id FROM tasks WHERE owner_id=:me AND kind='team'{}))"
+CHECKER = "(t.owner_id=:me OR t.parent_id IN (SELECT id FROM tasks WHERE owner_id=:me AND kind='team' AND deleted_at IS NULL{}))"
 MEMBER = 't.id IN (SELECT task_id FROM task_members WHERE user_id=:me)'
 LATEST = "(SELECT MAX(id) FROM events WHERE task_id=t.id AND kind IN ('claim','submit','return','accept'))"
 
 TASKS = f'''SELECT a.*,u.name who FROM (
     SELECT 'review' kind,t.id task_id,t.title,e.id ref,e.user_id who_id,e.created_at at,'' body
       FROM tasks t JOIN events e ON e.id={LATEST}
-     WHERE t.status='review' AND e.kind='submit' AND {CHECKER.format(" AND status<>'done'")}
+     WHERE t.deleted_at IS NULL AND t.status='review' AND e.kind='submit' AND {CHECKER.format(" AND status<>'done'")}
     UNION ALL
     SELECT 'extend',t.id,t.title,x.id,x.user_id,x.created_at,x.new_deadline
       FROM tasks t JOIN extensions x ON x.task_id=t.id
-     WHERE t.status='active' AND x.status='pending' AND x.user_id<>:me AND {CHECKER.format('')}
+     WHERE t.deleted_at IS NULL AND t.status='active' AND x.status='pending' AND x.user_id<>:me AND {CHECKER.format('')}
        AND (t.parent_id IS NULL OR NOT {MEMBER})
     UNION ALL
     SELECT 'return',t.id,t.title,e.id,e.user_id,e.created_at,e.body
       FROM tasks t JOIN events e ON e.id={LATEST}
-     WHERE t.status='active' AND e.kind='return' AND {MEMBER}
+     WHERE t.deleted_at IS NULL AND t.status='active' AND e.kind='return' AND {MEMBER}
 ) a JOIN users u ON u.id=a.who_id ORDER BY a.at DESC'''
 
 

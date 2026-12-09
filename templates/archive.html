@@ -1,0 +1,55 @@
+{% extends 'base.html' %}
+{% from 'components/icon.html' import icon %}
+{% from 'components/ui.html' import task_card %}
+{% block title %}归档任务 · 結 YUI{% endblock %}
+{% block body_class %}page-archive{% endblock %}
+{% block content %}
+<div class="wrap archive-page">
+  <a class="back" href="{{ url_for('index') }}">{{ icon('back') }}回到发现</a>
+  <header class="archive-head">
+    <div>
+      <span class="label">归档任务</span>
+      <h1>已过期的任务 <span class="count">{{ total }}</span></h1>
+      <p>过了截止时间还没完成的任务都会自动收进这里，不再散在主页和列表里。点进任务后，发布者仍可以延期重新激活，或删掉不需要的测试任务。</p>
+    </div>
+    <div class="archive-actions">
+      <a class="btn btn-line btn-sm" href="{{ url_for('archive.trash') }}">{{ icon('trash') }}回收站{% if my_trash %} ({{ my_trash }}){% endif %}</a>
+    </div>
+  </header>
+
+  <form class="frow archive-filter" method="get" action="{{ url_for('archive.board') }}" role="search">
+    {% for name in ('scope', 'status', 'kind') %}{% if request.args.get(name) %}<input type="hidden" name="{{ name }}" value="{{ request.args.get(name) }}">{% endif %}{% endfor %}
+    <label class="search">{{ icon('search') }}<input type="search" name="q" value="{{ query }}" placeholder="搜过期任务的标题或说明" aria-label="搜索归档任务"></label>
+    <div class="chips">
+      <a class="chip" href="{{ page_url(scope='all') }}" {% if scope == 'all' %}aria-current="true"{% endif %}>全部 {{ total }}</a>
+      <a class="chip" href="{{ page_url(scope='mine') }}" {% if scope == 'mine' %}aria-current="true"{% endif %}>与我相关 {{ mine_total }}</a>
+      <a class="chip" href="{{ page_url(scope='published') }}" {% if scope == 'published' %}aria-current="true"{% endif %}>我发布的</a>
+      <a class="chip" href="{{ page_url(scope='claimed') }}" {% if scope == 'claimed' %}aria-current="true"{% endif %}>我参与的</a>
+    </div>
+  </form>
+
+  <div class="chips tag-row">
+    <a class="chip" href="{{ page_url(status='') }}" {% if not status %}aria-current="true"{% endif %}>全部原状态</a>
+    {% for key, label in archived_statuses.items() %}
+    <a class="chip" href="{{ page_url(status=key) }}" {% if status == key %}aria-current="true"{% endif %}>{{ label }}</a>
+    {% endfor %}
+    <a class="chip" href="{{ page_url(kind='' if kind == 'team' else 'team') }}" {% if kind == 'team' %}aria-current="true"{% endif %}>只看大任务</a>
+  </div>
+
+  {% if tasks %}
+  <div class="cards archive-cards">
+    {% for task in tasks %}{{ task_card(task, tags_of[task.id], earned_keys, loop.index0) }}{% endfor %}
+  </div>
+  {% else %}
+  <div class="empty panel">
+    <b>没有符合条件的归档任务</b>
+    <span>{% if total %}换个筛选条件试试。{% else %}目前没有已过期的任务。{% endif %}</span>
+    {% if query or scope != 'all' or status or kind %}
+    <a class="btn btn-line btn-sm" href="{{ url_for('archive.board') }}">查看全部归档</a>
+    {% else %}
+    <a class="btn btn-line btn-sm" href="{{ url_for('index') }}">回到发现</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

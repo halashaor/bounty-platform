@@ -9,11 +9,14 @@ NOTE_LIMIT = 40
 
 def listing(db):
     """The team's tags in the admin's order, with a note and how much each is used."""
+    ts = now()
     return [dict(row) for row in db.execute('''SELECT o.name,o.note,o.position,
-            (SELECT COUNT(*) FROM task_tags x JOIN tasks t ON t.id=x.task_id WHERE x.tag=o.name AND t.status='open') open,
-            (SELECT COUNT(*) FROM task_tags x WHERE x.tag=o.name) used,
+            (SELECT COUNT(*) FROM task_tags x JOIN tasks t ON t.id=x.task_id
+             WHERE x.tag=o.name AND t.deleted_at IS NULL AND t.status='open' AND t.deadline>?) open,
+            (SELECT COUNT(*) FROM task_tags x JOIN tasks t ON t.id=x.task_id
+             WHERE x.tag=o.name AND t.deleted_at IS NULL) used,
             (SELECT COUNT(*) FROM interests i WHERE i.tag=o.name) fans
-        FROM org_tags o ORDER BY o.position,o.name''')]
+        FROM org_tags o ORDER BY o.position,o.name''', (ts,))]
 
 
 def names(db):

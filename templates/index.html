@@ -133,6 +133,7 @@
         <label class="search">{{ icon('search') }}<input type="search" name="q" value="{{ query }}" placeholder="搜标题或说明" aria-label="搜索任务"></label>
         {% if projects %}<select name="project" aria-label="项目" onchange="this.form.submit()"><option value="">全部项目</option>{% for name in projects %}<option {% if project == name %}selected{% endif %}>{{ name }}</option>{% endfor %}</select>{% endif %}
         <a class="toggle{{ ' on' if unlock }}" href="{{ page_url(unlock='' if unlock else '1') }}" role="switch" aria-checked="{{ 'true' if unlock else 'false' }}"><i></i>只看能拿新勋章的</a>
+        {% if archived_count %}<a class="btn btn-line btn-sm archive-entry" href="{{ url_for('archive.board') }}">{{ icon('archive') }}归档任务 {{ archived_count }}</a>{% endif %}
       </form>
       <div class="chips tag-row">
         <a class="chip" href="{{ page_url(tag='') }}" {% if not tag %}aria-current="true"{% endif %}>全部标签</a>
@@ -159,6 +160,7 @@
       </div>
       <p class="also">也看看：
         {% for key, label in statuses.items() %}{% if key != status %}<a href="{{ page_url(status=key) }}">{{ label }} {{ counts.get(key, 0) }}</a>{% endif %}{% endfor %}
+        <a class="also-archive" href="{{ url_for('archive.board') }}">{{ icon('archive') }}归档任务 {{ archived_count }}</a>
       </p>
     </div>
 

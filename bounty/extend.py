@@ -15,11 +15,12 @@ def checker(db, task, user_id):
     if db.execute('SELECT 1 FROM task_members WHERE task_id=? AND user_id=?', (task['id'], user_id)).fetchone():
         return False
     return task['owner_id'] == user_id or bool(db.execute(
-        "SELECT 1 FROM tasks WHERE id=? AND kind='team' AND owner_id=?", (task['parent_id'], user_id)).fetchone())
+        "SELECT 1 FROM tasks WHERE id=? AND kind='team' AND owner_id=? AND deleted_at IS NULL",
+        (task['parent_id'], user_id)).fetchone())
 
 
 def _task(db, task_id):
-    task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+    task = db.execute('SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone()
     if not task:
         raise InvalidAction('任务不存在。')
     return task

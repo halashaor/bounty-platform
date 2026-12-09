@@ -20,8 +20,8 @@ PREVIEW = 280
 INVOLVED = '''(t.user_id=:me
  OR EXISTS (SELECT 1 FROM posts x WHERE x.topic_id=t.id AND x.user_id=:me)
  OR EXISTS (SELECT 1 FROM post_mentions m JOIN posts x ON x.id=m.post_id WHERE x.topic_id=t.id AND m.user_id=:me)
- OR EXISTS (SELECT 1 FROM tasks k WHERE k.id=t.task_id AND k.owner_id=:me)
- OR EXISTS (SELECT 1 FROM task_members k WHERE k.task_id=t.task_id AND k.user_id=:me))'''
+ OR EXISTS (SELECT 1 FROM tasks k WHERE k.id=t.task_id AND k.deleted_at IS NULL AND k.owner_id=:me)
+ OR EXISTS (SELECT 1 FROM task_members k JOIN tasks tk ON tk.id=k.task_id WHERE k.task_id=t.task_id AND tk.deleted_at IS NULL AND k.user_id=:me))'''
 UNREAD = '''p.user_id<>:me AND p.id>COALESCE((SELECT r.post_id FROM topic_reads r WHERE r.topic_id=t.id AND r.user_id=:me),0)'''
 
 
@@ -73,7 +73,7 @@ def start(path, user_id, title, body, task_id=None, to=(), via='web'):
     """Open a topic with its first post; returns (topic id, ids of the people named)."""
     title = _text(title, '标题', TITLE_LIMIT)
     with connect(path, write=True) as db:
-        if task_id is not None and not db.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone():
+        if task_id is not None and not db.execute('SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL', (task_id,)).fetchone():
             raise InvalidAction('关联的任务不存在。')
         topic_id = db.execute('INSERT INTO topics (title,user_id,task_id,created_at) VALUES (?,?,?,?)',
                               (title, user_id, task_id, now())).lastrowid
@@ -97,7 +97,8 @@ def topic(db, topic_id, viewer):
     row = db.execute('''SELECT t.*,u.name user_name,k.title task_title,k.status task_status,
             (SELECT COUNT(*) FROM posts p WHERE p.topic_id=t.id) posts,
             COALESCE((SELECT r.post_id FROM topic_reads r WHERE r.topic_id=t.id AND r.user_id=?),0) last_read
-        FROM topics t JOIN users u ON u.id=t.user_id LEFT JOIN tasks k ON k.id=t.task_id WHERE t.id=?''',
+        FROM topics t JOIN users u ON u.id=t.user_id
+        LEFT JOIN tasks k ON k.id=t.task_id AND k.deleted_at IS NULL WHERE t.id=?''',
                      (viewer, topic_id)).fetchone()
     return dict(row) if row else None
 
@@ -149,7 +150,7 @@ def listing(db, viewer, q='', task_id=None, mine=False, limit=PAGE, offset=0):
             (SELECT MAX(p.id) FROM posts p WHERE p.topic_id=t.id) last_id,
             {INVOLVED} involved,
             (SELECT COUNT(*) FROM posts p WHERE p.topic_id=t.id AND {UNREAD}) unseen
-        FROM topics t JOIN users u ON u.id=t.user_id LEFT JOIN tasks k ON k.id=t.task_id{where}
+        FROM topics t JOIN users u ON u.id=t.user_id LEFT JOIN tasks k ON k.id=t.task_id AND k.deleted_at IS NULL{where}
         ORDER BY last_id DESC LIMIT :limit OFFSET :offset''', dict(values, limit=limit, offset=offset))]
     last = _previews(db, [item['last_id'] for item in items]) if items else {}
     for item in items:
@@ -171,7 +172,7 @@ def inbox(db, viewer, after=0, upto=None, limit=50):
     items = [dict(row) for row in db.execute(f'''SELECT t.id topic_id,t.title,t.task_id,k.title task_title,
             COUNT(*) unread,MIN(p.id) first_unread,MAX(p.id) last_id,
             MAX(EXISTS (SELECT 1 FROM post_mentions m WHERE m.post_id=p.id AND m.user_id=:me)) mentioned
-        FROM topics t JOIN posts p ON p.topic_id=t.id LEFT JOIN tasks k ON k.id=t.task_id
+        FROM topics t JOIN posts p ON p.topic_id=t.id LEFT JOIN tasks k ON k.id=t.task_id AND k.deleted_at IS NULL
         WHERE p.id>:after AND p.id<=:upto AND {UNREAD} AND {INVOLVED}
         GROUP BY t.id ORDER BY last_id DESC LIMIT :limit''', dict(me=viewer, after=after, upto=upto, limit=limit))]
     last = _previews(db, [item['last_id'] for item in items]) if items else {}
@@ -279,7 +280,7 @@ def install(app):
         with connect(path) as db:
             # 能关联的任务：自己发布 / 在做 / 一起做、还没完成的；从任务页过来的那个任务也放进去
             tasks = db.execute('''SELECT DISTINCT t.id,t.title FROM tasks t LEFT JOIN task_members m ON m.task_id=t.id
-                WHERE (t.status<>'done' AND (t.owner_id=:me OR m.user_id=:me)) OR t.id=:task
+                WHERE t.deleted_at IS NULL AND ((t.status<>'done' AND (t.owner_id=:me OR m.user_id=:me)) OR t.id=:task)
                 ORDER BY t.id DESC LIMIT 40''', dict(me=g.user['id'], task=task_id)).fetchall()
             members = people(db)
         return render_template('talk_new.html', tasks=tasks, members=members, form=form, task_id=task_id,
